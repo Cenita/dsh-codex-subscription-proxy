@@ -247,8 +247,9 @@ export const supportsCodexFastMode = modelId => typeof modelId === 'string' && (
 )
 
 // Independent proxy settings are flat profile fields. Credentials are never
-// accepted: the proxy URL may only be an http(s) origin without userinfo,
-// path, query or hash, and there are no username/password fields.
+// accepted: the proxy URL may only be an http(s) or socks5/socks5h origin
+// without userinfo, path, query or hash, and there are no username/password
+// fields. Both SOCKS schemes resolve target host names through the proxy.
 export const PROXY_ENABLED_FIELD = 'proxyEnabled'
 export const PROXY_URL_FIELD = 'proxyUrl'
 export const PROXY_MODEL_SSE_FIELD = 'proxyModelSse'
@@ -257,6 +258,9 @@ export const PROXY_AUTH_FIELD = 'proxyAuth'
 export const PROXY_WEBSOCKET_FIELD = 'proxyWebSocket'
 export const PROXY_IMAGE_FIELD = 'proxyImage'
 export const MAX_PROXY_URL_LENGTH = 2048
+export const PROXY_URL_SCHEMES = Object.freeze(['http', 'https', 'socks5', 'socks5h'])
+const PROXY_URL_PROTOCOLS = Object.freeze(PROXY_URL_SCHEMES.map(scheme => `${scheme}:`))
+const SOCKS_PROXY_URL_PROTOCOLS = Object.freeze(['socks5:', 'socks5h:'])
 export const PROXY_FIELDS = Object.freeze([
   PROXY_ENABLED_FIELD,
   PROXY_URL_FIELD,
@@ -280,29 +284,43 @@ export const PROXY_CREDENTIAL_FIELDS = Object.freeze([
 ])
 
 const invalidProxyUrl = () => Object.assign(
-  new Error('Invalid proxy URL. Use an http:// or https:// proxy address without credentials, path, query or hash.'),
+  new Error('Invalid proxy URL. Use an http://, https://, socks5:// or socks5h:// proxy address without credentials, path, query or hash.'),
   { code: 'invalid-proxy-url' },
 )
 
 /**
  * Strictly validate a proxy address. Empty clears the address; any other value
- * must be a plain http(s) origin. Returns the normalized URL string and throws
- * an Error with code 'invalid-proxy-url' for anything else.
+ * must be a plain http(s), socks5 or socks5h origin (socks5:// and socks5h://
+ * both resolve target host names through the proxy). Returns the normalized
+ * URL string and throws an Error with code 'invalid-proxy-url' for anything else.
  */
 export function validateProxyUrl(value) {
   if (typeof value !== 'string') throw invalidProxyUrl()
   const raw = value.trim()
   if (raw === '') return ''
   if (raw.length > MAX_PROXY_URL_LENGTH || /[\u0000-\u0020\u007f]/u.test(raw) || raw.includes('\\')) throw invalidProxyUrl()
+  const parts = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]*)(.*)$/iu.exec(raw)
+  if (parts === null) throw invalidProxyUrl()
+  const protocol = `${parts[1].toLowerCase()}:`
+  if (!PROXY_URL_PROTOCOLS.includes(protocol)) throw invalidProxyUrl()
+  // Reject userinfo in the raw authority too: WHATWG URL strips some invalid
+  // authority forms instead of exposing them through username/password.
+  if (!parts[2] || parts[2].includes('@')) throw invalidProxyUrl()
+  // Only a missing trailing slash or a single root slash is allowed; any other
+  // suffix is a path, query, hash or whitespace-free garbage.
+  const suffix = parts[3]
+  if (suffix !== '' && suffix !== '/') throw invalidProxyUrl()
   let url
   try { url = new URL(raw) } catch { throw invalidProxyUrl() }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw invalidProxyUrl()
+  if (url.protocol !== protocol) throw invalidProxyUrl()
   if (url.username !== '' || url.password !== '') throw invalidProxyUrl()
-  if (url.search !== '' || url.hash !== '' || (url.pathname !== '/' && url.pathname !== '')) throw invalidProxyUrl()
+  if (url.search !== '' || url.hash !== '') throw invalidProxyUrl()
+  if (url.pathname !== '/' && url.pathname !== '') throw invalidProxyUrl()
   if (!url.hostname || url.hostname.includes('%') || url.hostname.includes('@')) throw invalidProxyUrl()
-  const authority = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/iu.exec(raw)?.[1] ?? ''
-  if (authority.includes('@')) throw invalidProxyUrl()
-  return url.toString()
+  const normalized = url.toString()
+  // non-special schemes keep a bare root slash in toString(); SOCKS has no
+  // request path, so the canonical socks5/socks5h origin never ends with one.
+  return SOCKS_PROXY_URL_PROTOCOLS.includes(protocol) && suffix === '/' ? normalized.slice(0, -1) : normalized
 }
 
 /** Strict validator that returns '' for a missing/invalid value instead of throwing. */

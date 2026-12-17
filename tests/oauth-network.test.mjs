@@ -105,9 +105,9 @@ test('the dedicated proxy stays on the exact model SSE endpoint and fails withou
   assert.equal(await resolveCodexOAuthProxy({ env, target: new URL('wss://chatgpt.com/') }), baseProxy)
   assert.equal(network.snapshot().model.route, 'model-proxy')
 
-  env.DSH_CODEX_SSE_PROXY = 'socks5://private-proxy.invalid:1111'
+  env.DSH_CODEX_SSE_PROXY = 'socks4://private-proxy.invalid:1111'
   await assert.rejects(runModel(), {
-    message: 'Invalid DSH_CODEX_SSE_PROXY. Use an HTTP or HTTPS CONNECT proxy.',
+    message: 'Invalid DSH_CODEX_SSE_PROXY. Use an HTTP, HTTPS, SOCKS5, or SOCKS5H CONNECT proxy.',
   })
   assert.equal(calls.length, 7)
 })
@@ -115,7 +115,11 @@ test('the dedicated proxy stays on the exact model SSE endpoint and fails withou
 test('OAuth proxy resolution honors standard environment variables and NO_PROXY', () => {
   assert.equal(proxyFromEnvironment({ HTTPS_PROXY: '127.0.0.1:7890' }), 'http://127.0.0.1:7890/')
   assert.equal(proxyFromEnvironment({ HTTPS_PROXY: 'http://127.0.0.1:7890', NO_PROXY: 'auth.openai.com' }), undefined)
+  // General environment proxy resolution stays HTTP(S)-only; SOCKS is only
+  // accepted on the dedicated model SSE override and independent settings.
   assert.equal(proxyFromEnvironment({ ALL_PROXY: 'socks5://127.0.0.1:7891' }), undefined)
+  assert.equal(proxyFromEnvironment({ ALL_PROXY: 'socks5h://127.0.0.1:7891' }), undefined)
+  assert.equal(proxyFromEnvironment({ ALL_PROXY: 'socks5://127.0.0.1:7891', NO_PROXY: 'auth.openai.com' }), undefined)
 })
 
 test('Windows system proxy is used without exposing or persisting registry state', async () => {

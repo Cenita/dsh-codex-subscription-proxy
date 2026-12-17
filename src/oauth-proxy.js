@@ -1,9 +1,14 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { validateProxyUrl } from './settings-contract.js'
 
 const execFileAsync = promisify(execFile)
 const CODEX_AUTH_HOST = 'auth.openai.com'
 
+// Environment, system and general-purpose proxies stay HTTP(S)-only, exactly
+// as before. SOCKS5 support is limited to the dedicated channels below
+// (independent proxy settings and DSH_CODEX_SSE_PROXY); those addresses never
+// enter undici's HTTP-proxy pool.
 export function normalizeProxy(raw) {
   if (typeof raw !== 'string' || raw.trim() === '') return undefined
   const value = raw.trim().includes('://') ? raw.trim() : `http://${raw.trim()}`
@@ -14,6 +19,18 @@ export function normalizeProxy(raw) {
   } catch {
     return undefined
   }
+}
+
+// DSH_CODEX_SSE_PROXY is the legacy dedicated model-SSE channel. HTTP(S) keeps
+// its old lenient normalization; SOCKS5/SOCKS5H is accepted only without
+// credentials, path, query or hash (the shared strict settings contract).
+export function normalizeModelSseProxy(raw) {
+  const legacy = normalizeProxy(raw)
+  if (legacy !== undefined) return legacy
+  if (typeof raw !== 'string') return undefined
+  const value = raw.trim()
+  if (!value.includes('://')) return undefined
+  try { return validateProxyUrl(value) || undefined } catch { return undefined }
 }
 
 const stripBrackets = host => (host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host)

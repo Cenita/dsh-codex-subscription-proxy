@@ -6,6 +6,7 @@ import { fill, usePreferenceSnapshot } from './client-shared.js'
 import {
   PROXY_FIELDS,
   PROXY_SETTINGS_DEFAULTS,
+  PROXY_URL_SCHEMES,
   PROXY_URL_FIELD,
   validateProxyUrl,
 } from './settings-contract.js'
@@ -24,7 +25,7 @@ function proxyUrlProblem(raw) {
   const text = String(raw ?? '').trim()
   if (text === '') return 'proxyUrlRequired'
   const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(text)
-  if (!scheme || !['http', 'https'].includes(scheme[1].toLowerCase())) return 'proxyUrlProtocol'
+  if (!scheme || !PROXY_URL_SCHEMES.includes(scheme[1].toLowerCase())) return 'proxyUrlProtocol'
   const authority = text.slice(scheme[0].length).split(/[/?#]/, 1)[0] ?? ''
   if (authority.includes('@')) return 'proxyUrlCredentials'
   try {

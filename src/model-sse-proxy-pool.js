@@ -10,9 +10,7 @@ const CLOSED_ERROR_MESSAGE = 'Codex model SSE proxy pool is closed'
 
 export function createModelSseProxyPool({ createProxyAgent, onProtocol, idleTimeoutMs = IDLE_TIMEOUT_MS } = {}) {
   let closed = false
-  // One reusable agent per pool key. The model transport keys independent and
-  // legacy routes separately so equal proxy URLs never share a connection.
-  const currents = new Map()
+  let current
   const retiring = new Set()
   const poolSockets = new WeakSet()
   const socketStates = new WeakMap()
@@ -85,7 +83,7 @@ export function createModelSseProxyPool({ createProxyAgent, onProtocol, idleTime
     entry.retired = true
     clearTimeout(entry.idleTimer)
     entry.idleTimer = undefined
-    if (currents.get(entry.poolKey) === entry) currents.delete(entry.poolKey)
+    if (current === entry) current = undefined
     retiring.add(entry)
     const action = immediate ? entry.agent.destroy() : entry.agent.close()
     entry.retirePromise = Promise.resolve(action).catch(() => {}).finally(() => {
@@ -95,47 +93,41 @@ export function createModelSseProxyPool({ createProxyAgent, onProtocol, idleTime
   }
 
   const scheduleIdle = entry => {
-    if (closed || entry.retired || currents.get(entry.poolKey) !== entry || entry.active.size > 0) return
+    if (closed || entry.retired || entry !== current || entry.active.size > 0) return
     clearTimeout(entry.idleTimer)
     entry.idleTimer = setTimeout(() => {
       entry.idleTimer = undefined
-      if (!closed && currents.get(entry.poolKey) === entry && entry.active.size === 0) {
+      if (!closed && entry === current && entry.active.size === 0) {
         void retire(entry, false)
       }
     }, idleTimeoutMs)
     entry.idleTimer.unref?.()
   }
 
-  const ensureEntry = (uri, poolKey = '') => {
-    const key = poolKey ?? ''
-    let entry = currents.get(key)
-    if (entry && entry.uri !== uri) {
-      void retire(entry, false)
-      entry = undefined
+  const ensureEntry = uri => {
+    if (current && current.uri !== uri) {
+      void retire(current, false)
     }
-    if (!entry) {
-      entry = {
+    if (!current) {
+      current = {
         uri,
-        poolKey: key,
         agent: buildAgent(uri),
         active: new Set(),
         idleTimer: undefined,
         retired: false,
         retirePromise: undefined,
       }
-      currents.set(key, entry)
     }
-    clearTimeout(entry.idleTimer)
-    entry.idleTimer = undefined
-    return entry
+    clearTimeout(current.idleTimer)
+    current.idleTimer = undefined
+    return current
   }
 
-  const dispatch = (uri, options, handler, signal, poolKey = '') => {
+  const dispatch = (uri, options, handler, signal) => {
     if (closed) throw new Error(CLOSED_ERROR_MESSAGE)
     if (signal?.aborted) {
-      const existing = currents.get(poolKey ?? '')
-      if (existing && existing.uri === uri && existing.active.size === 0) {
-        void retire(existing, true)
+      if (current && current.uri === uri && current.active.size === 0) {
+        void retire(current, true)
       }
       if (typeof handler?.onResponseError === 'function') {
         handler.onResponseError(null, signal.reason)
@@ -145,7 +137,7 @@ export function createModelSseProxyPool({ createProxyAgent, onProtocol, idleTime
       return false
     }
 
-    const entry = ensureEntry(uri, poolKey)
+    const entry = ensureEntry(uri)
     const token = { aborted: false }
     entry.active.add(token)
 
@@ -216,15 +208,12 @@ export function createModelSseProxyPool({ createProxyAgent, onProtocol, idleTime
     }
   }
 
-  const drain = () => {
-    const pending = [...currents.values()].map(entry => retire(entry, false)).filter(Boolean)
-    return Promise.allSettled(pending)
-  }
+  const drain = () => retire(current, false)
 
   const close = async () => {
     if (!closed) {
       closed = true
-      for (const entry of [...currents.values()]) void retire(entry, false)
+      if (current) void retire(current, false)
     }
     const pending = [...retiring].map(entry => entry.retirePromise).filter(Boolean)
     await Promise.allSettled(pending)
@@ -234,13 +223,14 @@ export function createModelSseProxyPool({ createProxyAgent, onProtocol, idleTime
   const destroy = () => {
     closed = true
     unsubscribeTelemetry()
-    for (const entry of currents.values()) {
+    if (current) {
+      const entry = current
+      current = undefined
       clearTimeout(entry.idleTimer)
       entry.idleTimer = undefined
       entry.retired = true
       retiring.add(entry)
     }
-    currents.clear()
     const pending = [...retiring].map(entry => {
       clearTimeout(entry.idleTimer)
       entry.idleTimer = undefined

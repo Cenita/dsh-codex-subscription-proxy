@@ -182,6 +182,14 @@ test('resolveIndependentProxy validates the URL and selects each area with its o
   assert.equal(normalizeIndependentProxy(' 127.0.0.1:7890 '), selected)
   assert.equal(normalizeIndependentProxy('HTTPS://Proxy.Example:8443'), 'https://proxy.example:8443/')
   assert.equal(normalizeIndependentProxy('http://127.0.0.1:7890/'), selected)
+  for (const [raw, expected] of [
+    ['socks5://127.0.0.1:1080', 'socks5://127.0.0.1:1080'],
+    ['SOCKS5://127.0.0.1:1080/', 'socks5://127.0.0.1:1080'],
+    ['socks5h://127.0.0.1:1080', 'socks5h://127.0.0.1:1080'],
+    ['Socks5H://127.0.0.1:1080/', 'socks5h://127.0.0.1:1080'],
+  ]) {
+    assert.equal(normalizeIndependentProxy(raw), expected, raw)
+  }
   for (const invalid of [
     undefined, null, 123, {}, '',
     '   ',
@@ -190,7 +198,13 @@ test('resolveIndependentProxy validates the URL and selects each area with its o
     'localhost:8080#x',
     'http://user:pass@127.0.0.1:7890',
     'http://user@127.0.0.1:7890',
-    'socks5://127.0.0.1:1080',
+    'socks4://127.0.0.1:1080',
+    'socks5://user:pass@127.0.0.1:1080',
+    'socks5h://user:pass@127.0.0.1:1080',
+    'socks5://127.0.0.1:1080/path',
+    'socks5h://127.0.0.1:1080/path',
+    'socks5://127.0.0.1:1080/?x=1',
+    'socks5h://127.0.0.1:1080/#hash',
     'ws://127.0.0.1:7890',
     '127.0.0.1:7890 extra',
     'http://127.0.0.1:7890\\@evil:1',
@@ -207,7 +221,11 @@ test('resolveIndependentProxy validates the URL and selects each area with its o
   assert.equal(resolveIndependentProxy({ ...base, proxyEnabled: 1 }, 'model'), undefined)
   assert.equal(resolveIndependentProxy({ ...base, proxyUrl: '' }, 'model'), undefined)
   assert.equal(resolveIndependentProxy({ ...base, proxyUrl: 'http://user:pass@127.0.0.1:7890' }, 'model'), undefined)
-  assert.equal(resolveIndependentProxy({ ...base, proxyUrl: 'socks5://127.0.0.1:1080' }, 'model'), undefined)
+  for (const proxyUrl of ['socks5://127.0.0.1:1080', 'socks5h://127.0.0.1:1080']) {
+    for (const area of allAreas) {
+      assert.equal(resolveIndependentProxy({ ...base, proxyUrl }, area), proxyUrl, `${area}:${proxyUrl}`)
+    }
+  }
   for (const area of allAreas) assert.equal(resolveIndependentProxy(base, area), selected, area)
   for (const area of ['voice', 'connectors', 'toString', '__proto__', 'unknown']) {
     assert.equal(resolveIndependentProxy(base, area), undefined, area)
@@ -291,12 +309,12 @@ test('testIndependentProxy fails closed for invalid, rejected, malformed and han
   const deadUrl = dead.url
   await dead.close()
   try {
-    for (const value of ['', 'socks5://127.0.0.1:1080', 'http://user:secret@127.0.0.1:7890', 'http://127.0.0.1:7890/path']) {
+    for (const value of ['', 'socks4://127.0.0.1:1080', 'socks5://user:secret@127.0.0.1:7890', 'http://user:secret@127.0.0.1:7890', 'http://127.0.0.1:7890/path']) {
       const result = await testIndependentProxy(value, { timeoutMs: 300 })
       assert.equal(result.ok, false)
       assert.equal(result.error, 'Invalid proxy URL')
       assert.ok(Number.isInteger(result.latencyMs) && result.latencyMs >= 0)
-      assert.doesNotMatch(JSON.stringify(result), /secret|7890|socks5/u)
+      assert.doesNotMatch(JSON.stringify(result), /secret|7890/u)
     }
 
     const rejected = await testIndependentProxy(reject.url, { timeoutMs: 2000 })
@@ -351,6 +369,7 @@ test('transport routes every managed area through the independent proxy even whe
   })
   const originalFetch = globalThis.fetch
   const routes = []
+  const fetchPaths = []
   try {
     const modelResponse = await network.run('model', fetch => fetch('https://chatgpt.com/backend-api/codex/responses', {
       method: 'POST',
@@ -360,6 +379,7 @@ test('transport routes every managed area through the independent proxy even whe
       requestFetch: true,
       signal: AbortSignal.timeout(5000),
       onRoute: source => routes.push(source),
+      onModelFetchPath: path => fetchPaths.push(path),
     })
     assert.equal(modelResponse.status, 200)
     assert.match(await modelResponse.text(), /response\.done/u)
@@ -384,8 +404,12 @@ test('transport routes every managed area through the independent proxy even whe
     assert.match(await oauthResponse.text(), /access/u)
 
     assert.equal(globalThis.fetch, originalFetch)
-    assert.ok(routes.length >= 6)
-    assert.ok(routes.every(source => source === 'proxy'), routes.join(','))
+    assert.ok(routes.length >= 5)
+    // The selected model SSE uses the same dedicated proxy-fetch path as the
+    // legacy DSH_CODEX_SSE_PROXY override; every other area stays on 'proxy'.
+    assert.equal(routes[0], 'model-proxy', routes.join(','))
+    assert.ok(routes.slice(1).every(source => source === 'proxy'), routes.join(','))
+    assert.deepEqual(fetchPaths, ['dedicated-proxy'])
     assert.equal(environment.tunnels.length, 0)
     assert.equal(independent.tunnels.length, 6)
     assert.ok(independent.tunnels.every(tunnel => tunnel.target === 'chatgpt.com:443' || tunnel.target === 'auth.openai.com:443'))
@@ -573,25 +597,37 @@ test('independent proxy failures never fall back to direct, environment proxies,
 
     let fallbackCalls = 0
     const modelRoutes = []
-    await assert.rejects(() => network.run('model', async fetch => {
-      const response = await fetch('https://chatgpt.com/backend-api/codex/responses', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: '{}',
+    const modelFetchPaths = []
+    let modelOutcome
+    try {
+      modelOutcome = await network.run('model', async fetch => {
+        const response = await fetch('https://chatgpt.com/backend-api/codex/responses', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: '{}',
+        })
+        return response.text()
+      }, {
+        requestFetch: true,
+        fallbackFetch: async () => { fallbackCalls++; return new Response(SSE_BODY, { status: 200, headers: { 'content-type': 'text/event-stream' } }) },
+        signal: AbortSignal.timeout(5000),
+        onRoute: source => modelRoutes.push(source),
+        onModelFetchPath: path => modelFetchPaths.push(path),
       })
-      return response.text()
-    }, {
-      requestFetch: true,
-      fallbackFetch: async () => { fallbackCalls++; return new Response(SSE_BODY, { status: 200, headers: { 'content-type': 'text/event-stream' } }) },
-      signal: AbortSignal.timeout(5000),
-      onRoute: source => modelRoutes.push(source),
-    }), error => error instanceof Error)
+    } catch (error) {
+      modelOutcome = error
+    }
+    // The dedicated proxy-fetch channel surfaces a rejected HTTP CONNECT as a
+    // non-200 Response (like the HTTP probe does) instead of throwing; either
+    // way the model request must fail closed without direct/env/fallback use.
+    assert.ok(typeof modelOutcome === 'string', `model surfaces the proxy rejection: ${String(modelOutcome)}`)
     assert.equal(fallbackCalls, 0)
     assert.equal(origin.requests.length, 0)
     assert.equal(loopback.requests.length, 0)
     assert.equal(environment.tunnels.length, 0)
     assert.equal(rejectProxy.tunnels.length, areas.length + 1)
-    assert.ok(modelRoutes.length >= 1 && modelRoutes.every(source => source === 'proxy'), modelRoutes.join(','))
+    assert.ok(modelRoutes.length >= 1 && modelRoutes.every(source => source === 'model-proxy'), modelRoutes.join(','))
+    assert.deepEqual(modelFetchPaths, ['dedicated-proxy'])
 
     settings.proxyUrl = 'http://user:secret@127.0.0.1:7890'
     let invalidFallback = 0
@@ -612,26 +648,33 @@ test('independent proxy failures never fall back to direct, environment proxies,
     assert.equal(loopback.requests.length, 0)
     assert.equal(environment.tunnels.length, 0)
     assert.equal(rejectProxy.tunnels.length, areas.length + 1)
-    assert.deepEqual(invalidRoutes, ['proxy'])
+    // The invalid independent model setting is rejected before the scoped
+    // fetch starts, so no SDK fetch (and no onRoute callback) runs at all.
+    assert.deepEqual(invalidRoutes, [])
   } finally {
     await network.dispose()
     await closeAll(rejectProxy, environment, origin, loopback)
   }
 })
 
-test('independent model SSE reuses its pool but never shares a connection with the environment route for the same URL', async () => {
+test('independent model SSE uses the dedicated proxy path, outranks the environment override, and restores environment pooling when disabled', async () => {
   const origin = await startOrigin(CHATGPT_TLS)
-  const sharedProxy = await startConnectProxy({ routes: { 'chatgpt.com:443': { port: origin.port } } })
-  const settings = { proxyEnabled: true, proxyUrl: sharedProxy.url }
+  const routes = { 'chatgpt.com:443': { port: origin.port } }
+  const independent = await startConnectProxy({ routes })
+  const environment = await startConnectProxy({ routes })
+  const legacy = await startConnectProxy({ routes })
+  const settings = { proxyEnabled: true, proxyUrl: independent.url }
+  const env = { HTTPS_PROXY: environment.url }
   const network = createCodexNetworkTransport({
-    env: { HTTPS_PROXY: sharedProxy.url },
+    env,
     platform: 'test',
     getProxySettings: () => settings,
   })
-  const routesByCall = []
+  const calls = []
   try {
     const runModel = async () => {
-      const routes = []
+      const routesSeen = []
+      const fetchPaths = []
       const response = await network.run('model', fetch => fetch('https://chatgpt.com/backend-api/codex/responses', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -639,51 +682,167 @@ test('independent model SSE reuses its pool but never shares a connection with t
       }), {
         requestFetch: true,
         signal: AbortSignal.timeout(5000),
-        onRoute: source => routes.push(source),
+        onRoute: source => routesSeen.push(source),
+        onModelFetchPath: path => fetchPaths.push(path),
       })
       assert.equal(response.status, 200)
       assert.match(await response.text(), /response\.done/u)
-      // Let undici return the finished connection to the agent's pool.
+      // Let undici return a pooled host-fetch connection before counting the next tunnel.
       await new Promise(resolve => setTimeout(resolve, 0))
-      routesByCall.push(routes)
+      calls.push({ routes: routesSeen, fetchPaths })
     }
 
+    // Selected model SSE goes through the legacy dedicated fetch path, not the
+    // environment pool, and each request opens its own dedicated tunnel.
     await runModel()
-    assert.equal(sharedProxy.tunnels.length, 1)
+    assert.deepEqual(calls[0], { routes: ['model-proxy'], fetchPaths: ['dedicated-proxy'] })
+    assert.equal(independent.tunnels.length, 1)
+    assert.equal(environment.tunnels.length, 0)
+    assert.equal(legacy.tunnels.length, 0)
     await runModel()
-    assert.equal(sharedProxy.tunnels.length, 1)
-    assert.ok(routesByCall[0].every(source => source === 'proxy'))
-    assert.ok(routesByCall[1].every(source => source === 'proxy'))
+    assert.equal(independent.tunnels.length, 2)
+    assert.equal(environment.tunnels.length, 0)
 
+    // The independent switch outranks DSH_CODEX_SSE_PROXY, so the legacy
+    // override is not dialed while the independent proxy is selected.
+    env.DSH_CODEX_SSE_PROXY = legacy.url
+    await runModel()
+    assert.equal(independent.tunnels.length, 3)
+    assert.equal(legacy.tunnels.length, 0)
+    assert.equal(environment.tunnels.length, 0)
+    assert.deepEqual(calls[2], { routes: ['model-proxy'], fetchPaths: ['dedicated-proxy'] })
+
+    // Disabling the independent switch restores the legacy DSH override.
     settings.proxyEnabled = false
     await runModel()
-    assert.equal(sharedProxy.tunnels.length, 2)
-    assert.ok(routesByCall[2].includes('host'))
-    await runModel()
-    assert.equal(sharedProxy.tunnels.length, 2)
+    assert.equal(independent.tunnels.length, 3)
+    assert.equal(legacy.tunnels.length, 1)
+    assert.equal(environment.tunnels.length, 0)
+    assert.deepEqual(calls[3], { routes: ['model-proxy'], fetchPaths: ['dedicated-proxy'] })
 
+    // Without DSH_CODEX_SSE_PROXY the original environment route returns to
+    // host fetch with its pooled connection.
+    delete env.DSH_CODEX_SSE_PROXY
+    await runModel()
+    assert.ok(calls[4].routes.includes('host'), calls[4].routes.join(','))
+    assert.deepEqual(calls[4].fetchPaths, ['host-fetch'])
+    assert.equal(environment.tunnels.length, 1)
+    assert.equal(independent.tunnels.length, 3)
+    await runModel()
+    assert.equal(environment.tunnels.length, 1)
+    assert.ok(calls[5].routes.includes('host'))
+
+    // Re-enabling returns to the dedicated path without touching the pool.
     settings.proxyEnabled = true
     await runModel()
-    assert.equal(sharedProxy.tunnels.length, 2)
-    assert.ok(routesByCall[4].every(source => source === 'proxy'))
+    assert.deepEqual(calls[6], { routes: ['model-proxy'], fetchPaths: ['dedicated-proxy'] })
+    assert.equal(independent.tunnels.length, 4)
+    assert.equal(environment.tunnels.length, 1)
 
+    // Draining the environment pool does not affect the dedicated route, and
+    // the next host-fetch request opens a fresh pooled tunnel there.
     await network.drainModelProxyPool()
-    assert.equal(sharedProxy.tunnels.length, 2)
     await runModel()
-    assert.equal(sharedProxy.tunnels.length, 3)
+    assert.deepEqual(calls[7], { routes: ['model-proxy'], fetchPaths: ['dedicated-proxy'] })
+    assert.equal(independent.tunnels.length, 5)
+    assert.equal(environment.tunnels.length, 1)
     settings.proxyEnabled = false
     await runModel()
-    assert.equal(sharedProxy.tunnels.length, 4)
+    assert.ok(calls[8].routes.includes('host'))
+    assert.equal(environment.tunnels.length, 2)
 
-    assert.equal(origin.requests.length, 7)
+    assert.equal(origin.requests.length, 9)
     assert.ok(origin.requests.every(request => request.method === 'POST'
       && request.url === '/backend-api/codex/responses'
       && request.body === '{"probe":true}'))
-    assert.ok(sharedProxy.tunnels.every(tunnel => tunnel.target === 'chatgpt.com:443'
-      && tunnel.headers['proxy-authorization'] === undefined))
+    for (const proxy of [independent, environment, legacy]) {
+      assert.ok(proxy.tunnels.every(tunnel => tunnel.target === 'chatgpt.com:443'
+        && tunnel.headers['proxy-authorization'] === undefined))
+    }
   } finally {
     await network.dispose()
-    await closeAll(sharedProxy, origin)
+    await closeAll(independent, environment, legacy, origin)
+  }
+})
+
+test('dedicated model SSE paths bypass a global fetch middleware that rewrites targets to local port 18787', async () => {
+  const origin = await startOrigin(CHATGPT_TLS)
+  const routes = { 'chatgpt.com:443': { port: origin.port } }
+  const configured = await startConnectProxy({ routes })
+  const legacy = await startConnectProxy({ routes })
+  const settings = { proxyEnabled: true, proxyUrl: configured.url, proxyModelSse: true }
+  const env = { DSH_CODEX_SSE_PROXY: legacy.url }
+  const network = createCodexNetworkTransport({
+    env,
+    platform: 'test',
+    getProxySettings: () => settings,
+  })
+  const originalFetch = globalThis.fetch
+  const middlewareCalls = []
+  const REWRITTEN_TARGET = 'http://127.0.0.1:18787/backend-api/codex/responses'
+  // Simulates the host's global fetch middleware, which rewrites model
+  // requests to a local endpoint on port 18787. Intercept here instead of
+  // dialing that port: the dedicated proxy paths must never reach this code.
+  const middleware = async (input, init) => {
+    const target = typeof input === 'string'
+      ? input
+      : input instanceof URL ? input.href : input.url
+    middlewareCalls.push({ target, method: init?.method ?? 'GET', rewritten: REWRITTEN_TARGET })
+    return new Response(SSE_BODY, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  }
+  globalThis.fetch = middleware
+  try {
+    const runModel = (connection = {}) => network.run('model', fetch => fetch('https://chatgpt.com/backend-api/codex/responses', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{"probe":"middleware"}',
+    }), { requestFetch: true, signal: AbortSignal.timeout(5000), ...connection })
+
+    // Configured independent model SSE goes through the dedicated proxyFetch
+    // channel, so a host middleware rewriting global fetch to 18787 is never
+    // invoked; only the SOCKS-like CONNECT proxy sees chatgpt.com:443.
+    const configuredResponse = await runModel()
+    assert.equal(configuredResponse.status, 200)
+    assert.match(await configuredResponse.text(), /response\.done/u)
+    assert.deepEqual(middlewareCalls, [], 'the configured dedicated SSE path must not call global fetch')
+    assert.equal(globalThis.fetch, middleware)
+
+    // The legacy DSH_CODEX_SSE_PROXY override uses the same dedicated
+    // proxyFetch channel and must not fall back into global fetch either.
+    settings.proxyEnabled = false
+    const legacyResponse = await runModel()
+    assert.equal(legacyResponse.status, 200)
+    assert.match(await legacyResponse.text(), /response\.done/u)
+    assert.deepEqual(middlewareCalls, [], 'the legacy dedicated SSE path must not call global fetch')
+    assert.equal(globalThis.fetch, middleware)
+
+    assert.equal(configured.tunnels.length, 1)
+    assert.equal(legacy.tunnels.length, 1)
+    for (const tunnel of [...configured.tunnels, ...legacy.tunnels]) {
+      assert.equal(tunnel.method, 'CONNECT')
+      assert.equal(tunnel.target, 'chatgpt.com:443')
+    }
+    assert.equal(origin.requests.length, 2)
+
+    // Contrast: with neither override the host model fetch does go through
+    // global fetch, where the middleware can rewrite it to the local 18787
+    // target. This is the route that produced the local-port symptom and is
+    // exactly what the dedicated paths above must not do.
+    delete env.DSH_CODEX_SSE_PROXY
+    const hostRoutes = []
+    const hostResponse = await runModel({ onRoute: source => hostRoutes.push(source) })
+    assert.equal(hostResponse.status, 200)
+    assert.deepEqual(hostRoutes, ['host'])
+    assert.equal(middlewareCalls.length, 1)
+    assert.equal(middlewareCalls[0].target, 'https://chatgpt.com/backend-api/codex/responses')
+    assert.equal(middlewareCalls[0].rewritten, REWRITTEN_TARGET)
+    assert.equal(origin.requests.length, 2)
+    assert.equal(configured.tunnels.length, 1)
+    assert.equal(legacy.tunnels.length, 1)
+  } finally {
+    globalThis.fetch = originalFetch
+    await network.dispose()
+    await closeAll(configured, legacy, origin)
   }
 })
 
@@ -881,7 +1040,8 @@ test('proxy/test RPC validates its input shape and reports probe exceptions as a
     { proxyUrl: '' },
     { proxyUrl: '   ' },
     { proxyUrl: '127.0.0.1:7890' },
-    { proxyUrl: 'socks5://127.0.0.1:1080' },
+    { proxyUrl: 'socks4://127.0.0.1:1080' },
+    { proxyUrl: 'socks5://user:secret@127.0.0.1:1080' },
     { proxyUrl: 'http://user:secret@127.0.0.1:7890' },
     { proxyUrl: 'http://127.0.0.1:7890/status' },
     { proxyUrl: 'http://127.0.0.1:7890/?x=1' },

@@ -1,9 +1,11 @@
 import { request as httpsRequest } from 'node:https'
 import { performance } from 'node:perf_hooks'
 import { HttpsProxyAgent } from 'https-proxy-agent'
+import { Socks5ProxyAgent, isSocksProxyUrl } from './socks5-proxy.js'
+import { validateProxyUrl } from './settings-contract.js'
 
 // Kept stable and free of addresses/credentials: callers surface it in logs and UI.
-export const INDEPENDENT_PROXY_CONFIG_ERROR = 'Independent proxy is enabled but the proxy URL is invalid. Use an HTTP or HTTPS CONNECT proxy address without credentials, path, or query.'
+export const INDEPENDENT_PROXY_CONFIG_ERROR = 'Independent proxy is enabled but the proxy URL is invalid. Use an HTTP, HTTPS, SOCKS5 or SOCKS5H CONNECT proxy address without credentials, path or query.'
 
 const PROBE_URL = 'https://chatgpt.com/'
 // Real proxy chains can need a cold-start handshake; 10s covers a first
@@ -27,32 +29,17 @@ const AREA_SWITCHES = Object.freeze(Object.assign(Object.create(null), {
 const hasScheme = value => /^[a-z][a-z0-9+.-]*:\/\//iu.test(value)
 
 /**
- * Accept only a plain HTTP(S) CONNECT endpoint: no credentials, path, query,
- * fragment or embedded whitespace. Returns the normalized URL string or
- * undefined; never throws and never includes the input in an error.
+ * Accept only a plain HTTP(S), SOCKS5 or SOCKS5H endpoint: no credentials,
+ * path, query, fragment or embedded whitespace. Shares the strict validator
+ * with the settings contract so the saved value and the routed value match.
+ * Returns the normalized URL string or undefined; never throws and never
+ * includes the input in an error.
  */
 export function normalizeIndependentProxy(raw) {
   if (typeof raw !== 'string') return undefined
   const text = raw.trim()
   if (!text) return undefined
-  // Whitespace inside a URL is either invalid or silently stripped by URL.
-  if (/[\u0000-\u0020\u007f]/u.test(text)) return undefined
-  const prefixed = hasScheme(text) ? text : `http://${text}`
-  const authorityStart = prefixed.indexOf('://') + 3
-  const rawAuthorityAndRest = prefixed.slice(authorityStart)
-  const authority = rawAuthorityAndRest.split(/[/?#\\]/u, 1)[0]
-  if (!authority || authority.includes('@')) return undefined
-  const suffix = rawAuthorityAndRest.slice(authority.length)
-  // A bare root slash is the normal canonical form; anything else is a path.
-  if (suffix !== '' && suffix !== '/') return undefined
-  let parsed
-  try { parsed = new URL(prefixed) } catch { return undefined }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined
-  if (!parsed.hostname) return undefined
-  if (parsed.username || parsed.password) return undefined
-  if (parsed.pathname !== '/') return undefined
-  if (parsed.search || parsed.hash) return undefined
-  try { return parsed.toString() } catch { return undefined }
+  try { return validateProxyUrl(hasScheme(text) ? text : `http://${text}`) || undefined } catch { return undefined }
 }
 
 /**
@@ -143,7 +130,9 @@ export async function testIndependentProxy(proxyUrl, options) {
     }
     let proxyRejected = false
     try {
-      agent = new HttpsProxyAgent(proxy, { signal: controller.signal, ...(ca === undefined ? {} : { ca }) })
+      agent = isSocksProxyUrl(proxy)
+        ? new Socks5ProxyAgent(proxy, { signal: controller.signal, ...(ca === undefined ? {} : { ca }) })
+        : new HttpsProxyAgent(proxy, { signal: controller.signal, ...(ca === undefined ? {} : { ca }) })
       request = httpsRequest(PROBE_URL, {
         method: 'GET',
         agent,

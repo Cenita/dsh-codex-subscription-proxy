@@ -97,7 +97,7 @@ function buildPreferencePatch(payload) {
     const value = payload[field]
     if (field === PROXY_URL_FIELD) {
       try { patch[field] = validateProxyUrl(value) } catch {
-        return { error: publicError('invalid-input', 'Invalid proxy URL. Use an http:// or https:// proxy address without credentials, path, query or hash.') }
+        return { error: publicError('invalid-input', 'Invalid proxy URL. Use an http://, https://, socks5:// or socks5h:// proxy address without credentials, path, query or hash.') }
       }
       continue
     }
@@ -398,7 +398,7 @@ export function createSubscriptionRpcHandler({
     }
     let proxyUrl
     try { proxyUrl = validateProxyUrl(payload[PROXY_URL_FIELD]) } catch {
-      return publicError('invalid-input', 'Invalid proxy URL. Use an http:// or https:// proxy address without credentials, path, query or hash.')
+      return publicError('invalid-input', 'Invalid proxy URL. Use an http://, https://, socks5:// or socks5h:// proxy address without credentials, path, query or hash.')
     }
     if (proxyUrl === '') return publicError('invalid-input', 'Enter a proxy URL to test')
     // testIndependentProxy resolves with { ok: false } for an unreachable proxy;

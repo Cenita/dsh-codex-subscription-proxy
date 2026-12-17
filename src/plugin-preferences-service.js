@@ -43,6 +43,7 @@ import {
   normalizeFetchProvider,
   normalizeInputImageDetail,
   normalizeOutputVerbosity,
+  normalizeProxySettings,
   normalizeQuickQuotaMode,
   normalizeReasoningSummary,
   normalizeRetryPolicy,
@@ -80,6 +81,7 @@ export function createPluginPreferencesService({
       const subagentBackend = getSubagentBackend()
       const fetchRouted = fetchRoutingAvailable()
       return {
+        ...normalizeProxySettings(settings.get()),
         [DISABLED_MODELS_FIELD]: normalizeDisabledModels(settings.get()[DISABLED_MODELS_FIELD]),
         [AUTO_QUOTA_RETRY_FIELD]: normalizeAutoQuotaRetry(settings.get()[AUTO_QUOTA_RETRY_FIELD]),
         [ACCOUNT_FAILOVER_FIELD]: normalizeAccountFailover(settings.get()[ACCOUNT_FAILOVER_FIELD]),

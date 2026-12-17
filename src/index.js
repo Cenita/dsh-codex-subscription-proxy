@@ -63,12 +63,16 @@ import {
   CUSTOM_INSTRUCTIONS_LIMIT, DEFAULT_ACCOUNT_FAILOVER, DEFAULT_AUTO_QUOTA_RETRY,
   DEFAULT_CONNECTOR_ACCOUNT, DEFAULT_CUSTOM_CONTEXT_WINDOW, DEFAULT_REASONING_EFFORT_FIELD,
   DISABLED_MODELS_FIELD, INPUT_IMAGE_DETAIL_FIELD, LEGACY_QUICK_QUOTA_FIELD,
+  MAX_PROXY_URL_LENGTH, PROXY_AUTH_FIELD, PROXY_ENABLED_FIELD, PROXY_IMAGE_FIELD,
+  PROXY_MODEL_SSE_FIELD, PROXY_QUOTA_FIELD, PROXY_SETTINGS_DEFAULTS, PROXY_URL_FIELD,
+  PROXY_WEBSOCKET_FIELD,
   MAX_CONNECTOR_ACCOUNT_LENGTH, QUICK_QUOTA_MODE_FIELD, QUICK_QUOTA_MODE_FORECAST,
   REASONING_SUMMARY_FIELD, RETRY_POLICY_FIELD,
   SPEED_MODE_FIELD, STREAM_IDLE_TIMEOUT_MINUTES_FIELD, normalizeConnectorMode,
   normalizeContextMode, normalizeCustomContextWindow, normalizeDefaultReasoningEffort,
   normalizeDisabledModels, normalizeQuickQuotaMode, normalizeRetryPolicy,
   normalizeStreamIdleTimeoutMinutes,
+  validateProxyUrl,
 } from './settings-contract.js'
 import { createSketchAgentBridge } from './sketch-agent-bridge.js'
 import { createSketchAgentTool } from './sketch-agent-tool.js'
@@ -134,6 +138,13 @@ const settingsFields = {
   [LEGACY_QUICK_QUOTA_FIELD]: z.boolean(),
   [CUSTOM_CONTEXT_WINDOW_FIELD]: z.number().step(1).min(128_000).max(1_000_000).default(DEFAULT_CUSTOM_CONTEXT_WINDOW),
   ...Object.fromEntries(Object.entries(CUSTOM_CONTEXT_MODEL_FIELDS).map(([modelKey, field]) => [field, z.number().step(1).min(128_000).max(CUSTOM_CONTEXT_MODEL_CAPS[modelKey]).default(CUSTOM_CONTEXT_MODEL_DEFAULTS[modelKey])])),
+  [PROXY_ENABLED_FIELD]: z.boolean().default(PROXY_SETTINGS_DEFAULTS[PROXY_ENABLED_FIELD]),
+  [PROXY_URL_FIELD]: z.transform(z.string().max(MAX_PROXY_URL_LENGTH), validateProxyUrl).default(PROXY_SETTINGS_DEFAULTS[PROXY_URL_FIELD]),
+  [PROXY_MODEL_SSE_FIELD]: z.boolean().default(PROXY_SETTINGS_DEFAULTS[PROXY_MODEL_SSE_FIELD]),
+  [PROXY_QUOTA_FIELD]: z.boolean().default(PROXY_SETTINGS_DEFAULTS[PROXY_QUOTA_FIELD]),
+  [PROXY_AUTH_FIELD]: z.boolean().default(PROXY_SETTINGS_DEFAULTS[PROXY_AUTH_FIELD]),
+  [PROXY_WEBSOCKET_FIELD]: z.boolean().default(PROXY_SETTINGS_DEFAULTS[PROXY_WEBSOCKET_FIELD]),
+  [PROXY_IMAGE_FIELD]: z.boolean().default(PROXY_SETTINGS_DEFAULTS[PROXY_IMAGE_FIELD]),
 }
 
 // Keep the metadata API usable by older hosts; the host-matched Schemastery
@@ -147,6 +158,7 @@ export function apply(ctx, config = {}) {
   setAuthFailureLogger((message, detail) => diagnosticLog.error('auth', message, detail))
   const network = createCodexNetworkTransport({
     onModelProxyProtocol: event => diagnosticLog.info('model-connection', `socket #${event.socketId} ${event.protocol} request #${event.requestNumber}`),
+    getProxySettings: () => settings.get(),
   })
   ctx.effect(() => () => network.dispose(), 'codex-subscription: model SSE proxy pool')
   const diagnosticOperations = createDiagnosticOperations()
@@ -205,7 +217,10 @@ export function apply(ctx, config = {}) {
     return () => { disposePersistent(); dispose(); ctx.llm.emitAdaptersUpdated?.() }
   }, 'codex-subscription: execution presets'))
 
-  const connection = createSubscriptionConnection({ resolveMode: () => settings.get().connectionMode })
+  const connection = createSubscriptionConnection({
+    resolveMode: () => settings.get().connectionMode,
+    getProxySettings: () => settings.get(),
+  })
   const requestAccountBySession = new Map()
   // The settings surface edits DSH's own default model instead of keeping a
   // second copy, so every new conversation opens on what the user selected.
@@ -572,7 +587,7 @@ export function apply(ctx, config = {}) {
   const coordinator = new CodexLoginCoordinator(auth)
   const remoteImages = createRemoteImageAssets({
     credentials: ({ signal }) => readSubscriptionCredentials(resolveAuth, options => store.read(PROVIDER, { ...options, signal }), signal),
-    fetch: (input, init) => network.fetch('remote', input, init),
+    fetch: (input, init) => network.fetch('remote-image', input, init),
     stateFile: dshHomePath('state', 'codex-subscription', 'remote-images.json'),
   })
   const remoteBridge = createDshRemoteControl({

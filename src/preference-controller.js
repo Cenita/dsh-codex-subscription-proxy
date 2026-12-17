@@ -50,6 +50,7 @@ import {
   FETCH_PROVIDER_FIELD,
   normalizeFetchProvider,
   SPEED_MODE_FIELD,
+  normalizeProxySettings,
 } from './settings-contract.js'
 import { readCapabilitySettings, CUSTOM_CONTEXT_OVERRIDES_FIELD } from './capability-settings.js'
 
@@ -92,6 +93,7 @@ export function createPreferenceController(rpc) {
       // Keep accepted ready surfaces mounted while a Host write is pending.
       status: current.status,
       ...capabilities,
+      ...normalizeProxySettings(value),
       autoQuotaRetry: normalizeAutoQuotaRetry(value?.[AUTO_QUOTA_RETRY_FIELD]),
       accountFailover: normalizeAccountFailover(value?.[ACCOUNT_FAILOVER_FIELD]),
       connectionMode: value?.connectionMode === 'websocket' ? 'websocket' : 'sse',
@@ -212,6 +214,7 @@ export function createPreferenceController(rpc) {
         subagentDefaultModel: normalizeSubagentModel(value?.subagentDefaultModel),
         subagentDefaultEffort: normalizeSubagentEffort(value?.subagentDefaultEffort),
         ...readCapabilitySettings(value),
+        ...normalizeProxySettings(value),
         [QUICK_QUOTA_MODE_FIELD]: normalizeQuickQuotaMode(
           value?.[QUICK_QUOTA_MODE_FIELD],
           value?.[LEGACY_QUICK_QUOTA_FIELD],

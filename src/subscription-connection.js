@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { closeOpenAICodexWebSocketSessions, resetOpenAICodexWebSocketDebugStats, getOpenAICodexWebSocketDebugStats } from '@earendil-works/pi-ai/api/openai-codex-responses'
 import { CODEX_WEBSOCKET_MESSAGE_TOO_LARGE, resolveCodexOAuthProxy } from './oauth-network.js'
+import { INDEPENDENT_PROXY_CONFIG_ERROR, independentProxyRoute, readIndependentProxySettings } from './independent-proxy.js'
 
 /**
  * Who a bearer token belongs to, stable across refreshes: the ChatGPT account id inside the token, so a
@@ -19,9 +20,11 @@ const COUNTERS = ['requests', 'connectionsCreated', 'connectionsReused', 'deltaR
 const defaultSdk = { close: closeOpenAICodexWebSocketSessions, reset: resetOpenAICodexWebSocketDebugStats, stats: getOpenAICodexWebSocketDebugStats }
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 56)
 const zero = () => Object.fromEntries(COUNTERS.map(key => [key, 0]))
+const readProxySettings = getProxySettings => readIndependentProxySettings(getProxySettings)
 
 /** Policy owns only recovery timing. SDK owns sockets, fallback and continuation. */
 export function createSubscriptionConnection({ resolveMode = () => 'sse', resolveProxy = resolveCodexOAuthProxy,
+  getProxySettings,
   sdk = defaultSdk, now = () => performance.now(), random = Math.random,
   cooldownMs = 30000, maxCooldownMs = 300000, maxSessions = 256, idleMs = 30 * 60000,
 } = {}) {
@@ -76,15 +79,38 @@ export function createSubscriptionConnection({ resolveMode = () => 'sse', resolv
     async prepare(options = {}, { model, allowWebSocket = true } = {}) {
       const preference = resolveMode() === 'websocket' ? 'websocket' : 'sse'
       if (preference === 'sse') return sse(options, preference, 'configured-sse')
-      if (!allowWebSocket) return sse(options, preference, 'forced-sse')
+      if (!allowWebSocket) {
+        const forced = sse(options, preference, 'forced-sse')
+        // Compaction forces SSE inside a WebSocket-mode model request. When the
+        // independent WebSocket proxy owns that request, its forced SSE stays
+        // on the same proxy instead of falling back to proxyModelSse/direct.
+        const websocketRoute = independentProxyRoute(readProxySettings(getProxySettings), 'websocket')
+        if (!websocketRoute.selected) return forced
+        if (!websocketRoute.url) throw new TypeError(INDEPENDENT_PROXY_CONFIG_ERROR)
+        return {
+          ...forced,
+          network: { websocket: true, websocketProxy: websocketRoute.url, websocketProxySource: 'independent-proxy' },
+        }
+      }
       if (!options.sessionId || options.cacheRetention === 'none') return sse(options, preference, 'no-session')
       const startedEpoch = epoch
       const endpoint = new URL(model?.baseUrl ?? 'https://chatgpt.com/backend-api')
-      const proxy = await resolveProxy({ target: endpoint, signal: options.signal })
+      // A supplied settings reader that throws (or returns nothing usable)
+      // fails closed with a safe error; a missing reader keeps legacy behavior.
+      options.signal?.throwIfAborted()
+      const websocketRoute = independentProxyRoute(readProxySettings(getProxySettings), 'websocket')
+      let proxy
+      if (websocketRoute.selected) {
+        if (!websocketRoute.url) throw new TypeError(INDEPENDENT_PROXY_CONFIG_ERROR)
+        proxy = websocketRoute.url
+      } else proxy = await resolveProxy({ target: endpoint, signal: options.signal })
       options.signal?.throwIfAborted()
       if (startedEpoch !== epoch) throw new DOMException('Connection scope was cleared', 'AbortError')
-      const group = hash([namespace, tokenScope(options.apiKey), endpoint.href, proxy])
-      const key = 'dsh-' + hash([namespace, options.sessionId, tokenScope(options.apiKey), endpoint.href, proxy])
+      // Independent and legacy sessions never alias, even with the same URL;
+      // the same independent URL still reuses its socket and prompt cache.
+      const proxyIdentity = websocketRoute.selected ? { source: 'independent-proxy', url: proxy } : proxy
+      const group = hash([namespace, tokenScope(options.apiKey), endpoint.href, proxyIdentity])
+      const key = 'dsh-' + hash([namespace, options.sessionId, tokenScope(options.apiKey), endpoint.href, proxyIdentity])
       const time = now()
       for (const entry of sessions.values()) if (!entry.active && time - entry.used >= idleMs) evict(entry)
       let entry = sessions.get(key)
@@ -92,7 +118,14 @@ export function createSubscriptionConnection({ resolveMode = () => 'sse', resolv
         if (sessions.size + retired.size >= maxSessions) {
           const oldest = [...sessions.values()].filter(item => !item.active).sort((a, b) => a.used - b.used)[0]
           if (oldest) evict(oldest)
-          else return sse(options, preference, 'capacity')
+          else {
+            // No probe slot is free, so this request uses SSE; the independent
+            // proxy picked for the WebSocket channel still owns that fallback.
+            const fallback = sse(options, preference, 'capacity')
+            return websocketRoute.selected
+              ? { ...fallback, network: { websocket: true, websocketProxy: proxy, websocketProxySource: 'independent-proxy' } }
+              : fallback
+          }
         }
         let circuit = groups.get(group)
         if (!circuit) groups.set(group, circuit = { sessions: 0, active: 0, streak: 0, retryAt: 0, probing: false })
@@ -125,7 +158,7 @@ export function createSubscriptionConnection({ resolveMode = () => 'sse', resolv
       let finished = false
       return {
         options: { ...options, sessionId: key, transport, websocketConnectTimeoutMs: 10000, env: {} },
-        network: { websocket: true, websocketProxy: proxy },
+        network: { websocket: true, websocketProxy: proxy, ...(websocketRoute.selected ? { websocketProxySource: 'independent-proxy' } : {}) },
         diagnostic: { preference, scope: key, selectionReason, cooldownMs: Math.max(0, Math.ceil(circuit.retryAt - time)) },
         finish(outcome = {}) {
           if (finished) return

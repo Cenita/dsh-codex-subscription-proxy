@@ -245,3 +245,83 @@ export const isAstraModel = modelId => typeof modelId === 'string' && /^gpt-6(?:
 export const supportsCodexFastMode = modelId => typeof modelId === 'string' && (
   /^gpt-5\.(?:5|6)(?:$|-)/u.test(modelId) || modelId === 'gpt-5.4' || /^gpt-6(?:$|[.-])/u.test(modelId)
 )
+
+// Independent proxy settings are flat profile fields. Credentials are never
+// accepted: the proxy URL may only be an http(s) origin without userinfo,
+// path, query or hash, and there are no username/password fields.
+export const PROXY_ENABLED_FIELD = 'proxyEnabled'
+export const PROXY_URL_FIELD = 'proxyUrl'
+export const PROXY_MODEL_SSE_FIELD = 'proxyModelSse'
+export const PROXY_QUOTA_FIELD = 'proxyQuota'
+export const PROXY_AUTH_FIELD = 'proxyAuth'
+export const PROXY_WEBSOCKET_FIELD = 'proxyWebSocket'
+export const PROXY_IMAGE_FIELD = 'proxyImage'
+export const MAX_PROXY_URL_LENGTH = 2048
+export const PROXY_FIELDS = Object.freeze([
+  PROXY_ENABLED_FIELD,
+  PROXY_URL_FIELD,
+  PROXY_MODEL_SSE_FIELD,
+  PROXY_QUOTA_FIELD,
+  PROXY_AUTH_FIELD,
+  PROXY_WEBSOCKET_FIELD,
+  PROXY_IMAGE_FIELD,
+])
+export const PROXY_SETTINGS_DEFAULTS = Object.freeze({
+  [PROXY_ENABLED_FIELD]: false,
+  [PROXY_URL_FIELD]: '',
+  [PROXY_MODEL_SSE_FIELD]: true,
+  [PROXY_QUOTA_FIELD]: true,
+  [PROXY_AUTH_FIELD]: true,
+  [PROXY_WEBSOCKET_FIELD]: true,
+  [PROXY_IMAGE_FIELD]: true,
+})
+export const PROXY_CREDENTIAL_FIELDS = Object.freeze([
+  'proxyUsername', 'proxyPassword', 'proxyUser', 'proxyPass', 'proxyCredentials',
+])
+
+const invalidProxyUrl = () => Object.assign(
+  new Error('Invalid proxy URL. Use an http:// or https:// proxy address without credentials, path, query or hash.'),
+  { code: 'invalid-proxy-url' },
+)
+
+/**
+ * Strictly validate a proxy address. Empty clears the address; any other value
+ * must be a plain http(s) origin. Returns the normalized URL string and throws
+ * an Error with code 'invalid-proxy-url' for anything else.
+ */
+export function validateProxyUrl(value) {
+  if (typeof value !== 'string') throw invalidProxyUrl()
+  const raw = value.trim()
+  if (raw === '') return ''
+  if (raw.length > MAX_PROXY_URL_LENGTH || /[\u0000-\u0020\u007f]/u.test(raw) || raw.includes('\\')) throw invalidProxyUrl()
+  let url
+  try { url = new URL(raw) } catch { throw invalidProxyUrl() }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw invalidProxyUrl()
+  if (url.username !== '' || url.password !== '') throw invalidProxyUrl()
+  if (url.search !== '' || url.hash !== '' || (url.pathname !== '/' && url.pathname !== '')) throw invalidProxyUrl()
+  if (!url.hostname || url.hostname.includes('%') || url.hostname.includes('@')) throw invalidProxyUrl()
+  const authority = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/iu.exec(raw)?.[1] ?? ''
+  if (authority.includes('@')) throw invalidProxyUrl()
+  return url.toString()
+}
+
+/** Strict validator that returns '' for a missing/invalid value instead of throwing. */
+export function normalizeProxyUrl(value) {
+  if (value === undefined || value === null) return ''
+  try { return validateProxyUrl(value) } catch { return undefined }
+}
+
+/** Always returns all seven flat proxy fields with their defaults applied. */
+export function normalizeProxySettings(value) {
+  const source = value !== null && typeof value === 'object' ? value : {}
+  const boolean = (field, fallback) => typeof source[field] === 'boolean' ? source[field] : fallback
+  return {
+    [PROXY_ENABLED_FIELD]: boolean(PROXY_ENABLED_FIELD, PROXY_SETTINGS_DEFAULTS[PROXY_ENABLED_FIELD]),
+    [PROXY_URL_FIELD]: normalizeProxyUrl(source[PROXY_URL_FIELD]) ?? '',
+    [PROXY_MODEL_SSE_FIELD]: boolean(PROXY_MODEL_SSE_FIELD, PROXY_SETTINGS_DEFAULTS[PROXY_MODEL_SSE_FIELD]),
+    [PROXY_QUOTA_FIELD]: boolean(PROXY_QUOTA_FIELD, PROXY_SETTINGS_DEFAULTS[PROXY_QUOTA_FIELD]),
+    [PROXY_AUTH_FIELD]: boolean(PROXY_AUTH_FIELD, PROXY_SETTINGS_DEFAULTS[PROXY_AUTH_FIELD]),
+    [PROXY_WEBSOCKET_FIELD]: boolean(PROXY_WEBSOCKET_FIELD, PROXY_SETTINGS_DEFAULTS[PROXY_WEBSOCKET_FIELD]),
+    [PROXY_IMAGE_FIELD]: boolean(PROXY_IMAGE_FIELD, PROXY_SETTINGS_DEFAULTS[PROXY_IMAGE_FIELD]),
+  }
+}

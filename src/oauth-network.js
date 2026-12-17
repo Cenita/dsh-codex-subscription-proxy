@@ -8,6 +8,7 @@ import {
   resolveCodexOAuthProxy,
   resolveCodexProxy,
 } from './oauth-proxy.js'
+import { INDEPENDENT_PROXY_CONFIG_ERROR, independentProxyRoute, normalizeIndependentProxy, readIndependentProxySettings } from './independent-proxy.js'
 import { request as httpsRequest } from 'node:https'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { promisify } from 'node:util'
@@ -34,6 +35,35 @@ const wireBytes = message => {
 const MODEL_SSE_PROXY_ENV = 'DSH_CODEX_SSE_PROXY'
 const CODEX_HOSTS = new Set([CODEX_AUTH_HOST, CODEX_SUBSCRIPTION_HOST])
 const OAUTH_HOSTS = new Set([CODEX_AUTH_HOST])
+// Areas governed by an independent proxy switch. login shares the OAuth
+// channel, remote-image shares the image channel. Other areas (voice, search,
+// connectors, remote, ...) always keep the original routing logic.
+const INDEPENDENT_PROXY_AREAS = Object.freeze({
+  model: 'model',
+  catalog: 'catalog',
+  predictions: 'predictions',
+  quota: 'quota',
+  'quota-reset': 'quota',
+  oauth: 'oauth',
+  login: 'oauth',
+  image: 'image',
+  'remote-image': 'image',
+})
+
+function readProxySettings(getProxySettings) {
+  return readIndependentProxySettings(getProxySettings)
+}
+
+// Signed image upload/download destinations are produced and validated by
+// remote-image-assets. Only the governed remote-image area may reach them
+// through the independent image proxy; every other area keeps the original
+// allowed-host gate.
+function isSignedImageTarget(target) {
+  return target.protocol === 'https:'
+    && !target.username && !target.password
+    && (!target.port || target.port === '443')
+    && /(?:\.blob\.core\.windows\.net|\.oaiusercontent\.com|\.openai\.com)$/u.test(target.hostname)
+}
 
 const networkScope = new AsyncLocalStorage()
 let activeScopes = 0
@@ -151,17 +181,25 @@ async function uncompressedModelRequest(input, init) {
   return { ...init, headers, body }
 }
 
-async function fetchInCodexScope(scope, fetchBeforeScope, input, init) {
+async function fetchInCodexScope(scope, fetchBeforeScope, input, init, directFetch = fetchBeforeScope) {
   if (scope === undefined) return fetchBeforeScope(input, init)
   const { options: scopedOptions, allowedHosts, resolved } = scope
   const proxyFetch = scopedOptions.fetchThroughProxy ?? fetchThroughProxy
   const target = new URL(typeof input === 'string' || input instanceof URL ? input : input.url)
-  if (target.protocol !== 'https:' || !allowedHosts.has(target.hostname)) return fetchBeforeScope(input, init)
+  const allowSignedImageTargets = scopedOptions.allowSignedImageTargets === true
+  if (target.protocol !== 'https:' || !(allowedHosts.has(target.hostname) || (allowSignedImageTargets && isSignedImageTarget(target)))) return fetchBeforeScope(input, init)
+  // The independent proxy outranks environment, Windows/macOS proxy and
+  // NO_PROXY. When enabled it fails closed instead of consulting those paths.
+  const independent = scopedOptions.independentProxy
+  const independentSelected = independent?.selected === true
   const dedicatedProxy = target.origin === `https://${CODEX_SUBSCRIPTION_HOST}` && target.pathname === CODEX_MODEL_SSE_PATH
+    && !independentSelected
     ? scopedOptions.modelSseProxy
     : undefined
   let route
-  if (dedicatedProxy) {
+  if (independentSelected) {
+    route = { url: independent.url, source: 'proxy' }
+  } else if (dedicatedProxy) {
     route = { url: normalizeProxy(dedicatedProxy), source: 'model-proxy' }
   } else {
     let proxy = resolved.get(target.hostname)
@@ -171,14 +209,19 @@ async function fetchInCodexScope(scope, fetchBeforeScope, input, init) {
     }
     route = await proxy
   }
-  const hostModelFetch = scopedOptions.requestFetch && target.origin === `https://${CODEX_SUBSCRIPTION_HOST}`
-    && target.pathname === CODEX_MODEL_SSE_PATH && !dedicatedProxy
-  if (hostModelFetch || dedicatedProxy) scopedOptions.onModelFetchPath?.(hostModelFetch ? 'host-fetch' : 'dedicated-proxy')
+  const modelSse = target.origin === `https://${CODEX_SUBSCRIPTION_HOST}` && target.pathname === CODEX_MODEL_SSE_PATH
+  const hostModelFetch = scopedOptions.requestFetch && modelSse && !dedicatedProxy && !independentSelected
+  // Independent model SSE bypasses host fetch middleware (like the explicit
+  // DSH_CODEX_SSE_PROXY route) and streams through the keyed proxy pool.
+  const independentModelFetch = scopedOptions.requestFetch && modelSse && independentSelected
+  if (hostModelFetch || dedicatedProxy || independentModelFetch) {
+    scopedOptions.onModelFetchPath?.(hostModelFetch ? 'host-fetch' : 'dedicated-proxy')
+  }
   scopedOptions.onRoute?.(hostModelFetch ? 'host' : route.source)
   try { scopedOptions.onTransport?.('sse') } catch {}
   let response
   try {
-    if (scopedOptions.requestFetch && target.origin === `https://${CODEX_SUBSCRIPTION_HOST}` && target.pathname === CODEX_MODEL_SSE_PATH) {
+    if (scopedOptions.requestFetch && modelSse) {
       const decoded = await uncompressedModelRequest(input, init)
       if (decoded !== init) scopedOptions.onModelRequestCompression?.('zstd-decoded')
       init = decoded
@@ -186,8 +229,20 @@ async function fetchInCodexScope(scope, fetchBeforeScope, input, init) {
       // The SDK's compressed buffer can be much smaller than what is sent.
       scopedOptions.onModelRequestBytes?.(wireBytes(init?.body))
     }
+    if (independentSelected && !route.url) throw new TypeError(INDEPENDENT_PROXY_CONFIG_ERROR)
     if (dedicatedProxy && !route.url) throw new TypeError('Invalid DSH_CODEX_SSE_PROXY. Use an HTTP or HTTPS CONNECT proxy.')
-    if (hostModelFetch) {
+    if (independentModelFetch) {
+      const proxyPool = scopedOptions.modelProxyPool ?? scope.ensureTemporaryModelProxyPool()
+      const signal = init?.signal ?? input?.signal
+      const poolKey = `independent:${route.url}`
+      const dispatcher = { dispatch(options, handler) {
+        // Never fall back to the global dispatcher: a proxy failure must not
+        // become a direct connection or a middleware replay.
+        scopedOptions.onRoute?.(route.source)
+        return proxyPool.dispatch(route.url, options, handler, signal ?? options?.signal, poolKey)
+      } }
+      response = await directFetch(input, { ...init, dispatcher })
+    } else if (hostModelFetch) {
       // Keep the host's fetch middleware in the chain. Proxy selection belongs
       // below fetch, not in a competing HTTP implementation ahead of it.
       if (!route.url || init?.dispatcher) response = await fetchBeforeScope(input, init)
@@ -211,7 +266,7 @@ async function fetchInCodexScope(scope, fetchBeforeScope, input, init) {
     try { scopedOptions.onFetchFailure?.(error) } catch {}
     throw error
   }
-  if (hostModelFetch || dedicatedProxy) scopedOptions.onModelHttpStatus?.(response.status)
+  if (hostModelFetch || dedicatedProxy || independentModelFetch) scopedOptions.onModelHttpStatus?.(response.status)
   return scopedOptions.transformResponse?.(response, target) ?? response
 }
 
@@ -320,7 +375,7 @@ export async function withCodexNetwork(run, options = {}) {
   }
   try {
     const fetch = requestFetch
-      ? (input, init) => fetchInCodexScope(scope, options.fallbackFetch ?? fetchBeforeScope, input, init)
+      ? (input, init) => fetchInCodexScope(scope, options.fallbackFetch ?? fetchBeforeScope, input, init, fetchBeforeScope)
       : undefined
     return await networkScope.run(scope, () => requestFetch ? run(fetch) : run())
   } finally {
@@ -381,10 +436,27 @@ export function createCodexNetworkTransport(options = {}) {
     let rejectedStatus
     try {
       const scoped = { ...options, ...connection }
+      // Read the snapshot once per request. When a reader is supplied, an
+      // unreadable snapshot must fail closed rather than look like "disabled".
+      const proxySettings = readProxySettings(scoped.getProxySettings)
+      const independentArea = INDEPENDENT_PROXY_AREAS[area]
       const modelRequest = area === 'model' && connection.requestFetch === true
+      // Once the independent WebSocket proxy owns a model request, the whole
+      // SDK attempt (WS -> SSE fallback, cooldown retries, later turns of the
+      // same session and compaction's forced SSE) stays on that proxy even
+      // when proxyModelSse is off or settings change mid-attempt.
+      const websocketIndependent = modelRequest && connection.websocketProxySource === 'independent-proxy'
+      const independentProxy = websocketIndependent
+        ? { selected: true, url: normalizeIndependentProxy(connection.websocketProxy) }
+        : independentArea
+          ? independentProxyRoute(proxySettings, independentArea)
+          : { selected: false }
+      const allowSignedImageTargets = area === 'remote-image' && independentProxy.selected === true
       const explicitProxy = modelRequest ? (scoped.env ?? process.env)[MODEL_SSE_PROXY_ENV]?.trim() : undefined
       const value = await withCodexNetwork(operation, {
         ...scoped,
+        independentProxy,
+        allowSignedImageTargets,
         ...(modelRequest ? { modelProxyPool } : {}),
         modelSseProxy: explicitProxy,
         onRoute: source => { route = source; routed = true; connection.onRoute?.(source) },

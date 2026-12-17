@@ -9,6 +9,7 @@ import { DefaultReasoningEffortPreference } from './default-reasoning-preference
 import { ComposerPredictionPreference } from './composer-prediction-preferences.jsx'
 import { RuntimeManagement } from './client-runtime-management.jsx'
 import { RemoteControlCard } from './client-remote-control.jsx'
+import { NetworkProxyCard } from './client-network-proxy.jsx'
 import { VoiceCallCard } from './client-voice-call.jsx'
 import { DiagnosticsCard } from './client-diagnostics.jsx'
 import { StorageCard } from './client-storage.jsx'
@@ -295,6 +296,7 @@ export function CreatePage({ preference, t }) {
 export function MorePage({ preference, rpc, t, diagnostics, active = true }) {
   const snapshot = usePreferenceSnapshot(preference)
   return <div className="codexSubscriptionAdvancedPreferences">
+    <NetworkProxyCard rpc={rpc} preference={preference} t={t} />
     <RemoteControlCard rpc={rpc} preference={preference} snapshot={snapshot} t={t} active={active} />
     <VoiceCallCard rpc={rpc} preference={preference} snapshot={snapshot} t={t} />
     <StorageCard rpc={rpc} t={t} />

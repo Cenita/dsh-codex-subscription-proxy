@@ -374,7 +374,13 @@ export function openaiCodexSubscriptionProvider({
         selectionReason: request.diagnostic?.selectionReason })
       effectiveSource = { ...source, options: next }
       health = streamHealth.begin({ sessionId: direct ? undefined : options?.sessionId, configured: request.diagnostic?.preference ?? request.options?.transport, selected: next.transport })
-      const scopedNetwork = direct ? request.network : overrides ?? request.network
+      let scopedNetwork = direct ? request.network : overrides ?? request.network
+      if (!direct && overrides && request.network?.websocketProxySource === 'independent-proxy') {
+        // Compaction forces SSE (websocket:false) through overrides; keep the
+        // independent proxy chosen for the WebSocket-mode request so the
+        // forced SSE never drops to proxyModelSse or a direct connection.
+        scopedNetwork = { ...overrides, websocketProxy: request.network.websocketProxy, websocketProxySource: request.network.websocketProxySource }
+      }
       stage = 'request'
       return { next, network: {
         ...scopedNetwork, modelAttempt: true,

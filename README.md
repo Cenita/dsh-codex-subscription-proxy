@@ -289,6 +289,7 @@ dsh --profile headless "只回复：ok"
 | **语音对话（Beta）** | 从输入框开始语音对话，支持打断与口头自然挂断；Linux 安装 GStreamer WebRTC 依赖后支持原生桌面直接通话，缺少 WebRTC 时可转到浏览器通话。 | 在“手机与更多”中开启，默认关闭。通话时按提示允许使用麦克风。 |
 | **Mac 上的 Skydive（Beta）** | 通过内置本地编译的 Swift 辅助程序（校验 OpenAI 官方签名 `2DC432GLL2`）调用 Mac 版 ChatGPT 的 Skydive 操作宿主 Mac 桌面，获取 OCR 文字或目标窗口截图，并在取消/超时时自动请求 Stop。 | 仅限 macOS（26+，需安装 Xcode 命令行工具及打开 ChatGPT Skydive）；默认关闭，位于“联网与工具”，每次派发均需 DSH 单次审批。 |
 | **Codex 独立子任务** | 用订阅登录执行 Codex 子任务，并设置子任务的模型与推理等级。 | 在 DSH 插件页安装“Codex 子智能体”。按“联网与工具 → 独立子任务”的提示准备 CLI，再选择 Codex（订阅）。 |
+| **独立代理** | 为指定的 Codex 订阅流量配置 HTTP(S) CONNECT 代理 | 默认关闭，在 **设置 → Codex → 手机与更多 → 网络代理** 中配置；[支持的流量与限制](docs/independent-proxy.md) |
 | **云端上下文压缩** | 使用 Codex 云端压缩继续长对话，同时保留 DSH 历史与原生压缩 | Beta / 实验性；默认关闭，开启的请求使用 SSE |
 | **WebSocket 连接** | 实验性复用连接和上下文传输，连接失败可回退 SSE | 默认 SSE。超过服务端通告的 WebSocket 大小上限时，发送前改走 SSE。 |
 | **Auto review 官方审查模型** | DSH Auto review 改用 Codex 自带的审查模型判断工具调用，审查规则与放行流程仍由 DSH 负责 | Beta；默认关闭，账号目录提供该模型时生效 |

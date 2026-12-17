@@ -12,15 +12,20 @@ import {
   DISABLED_MODELS_FIELD,
   MAX_CONNECTOR_ACCOUNT_LENGTH,
   OUTPUT_VERBOSITY_FIELD,
+  PROXY_CREDENTIAL_FIELDS,
+  PROXY_FIELDS,
+  PROXY_URL_FIELD,
   SPEED_MODE_FIELD,
   normalizeCustomContextWindow,
   normalizeDisabledModels,
+  validateProxyUrl,
 } from './settings-contract.js'
 import { FETCH_ORDER_FIELD, FETCH_ORDER_RELOAD_REQUIRED, validateFetchOrder } from './fetch-order.js'
 import { normalizeSubagentModel } from './subagent-defaults.js'
 import { capabilityPatch } from './capability-settings.js'
 import { ORIGINAL_IMAGE_CHUNK_BYTES, ORIGINAL_IMAGE_ID_PATTERN } from './image-original-contract.js'
 import { applyAccountTransition } from './account-transition.js'
+import { testIndependentProxy } from './independent-proxy.js'
 
 const ok = value => ({ ok: true, value })
 
@@ -82,6 +87,23 @@ export async function settlesLive(preferences, patch, signal, { attempts = 8, de
 
 function buildPreferencePatch(payload) {
   const patch = capabilityPatch(payload)
+  for (const field of PROXY_CREDENTIAL_FIELDS) {
+    if (Object.hasOwn(payload ?? {}, field)) {
+      return { error: publicError('invalid-input', 'Proxy credentials are not supported') }
+    }
+  }
+  for (const field of PROXY_FIELDS) {
+    if (!Object.hasOwn(payload ?? {}, field)) continue
+    const value = payload[field]
+    if (field === PROXY_URL_FIELD) {
+      try { patch[field] = validateProxyUrl(value) } catch {
+        return { error: publicError('invalid-input', 'Invalid proxy URL. Use an http:// or https:// proxy address without credentials, path, query or hash.') }
+      }
+      continue
+    }
+    if (typeof value !== 'boolean') return { error: publicError('invalid-input', `Invalid ${field} preference`) }
+    patch[field] = value
+  }
   if (Object.hasOwn(payload ?? {}, CUSTOM_INSTRUCTIONS_FIELD)) {
     const instructions = payload[CUSTOM_INSTRUCTIONS_FIELD]
     if (typeof instructions !== 'string' || instructions.length > CUSTOM_INSTRUCTIONS_LIMIT) {
@@ -184,6 +206,7 @@ export function createSubscriptionRpcHandler({
   closeConnections,
   onAccountChanged,
   onCleanupFailure,
+  testProxy = testIndependentProxy,
 }) {
   const handleNativeVoice = (action, payload, signal) => rpcAction(signal, async () => {
     if (!nativeVoice) return publicError('voice-native-unavailable', 'Native voice is unavailable')
@@ -362,6 +385,35 @@ export function createSubscriptionRpcHandler({
     return publicError('internal', knownErrorMessage(RESET_CREDIT_KNOWN_ERRORS, error, fallback))
   })
 
+  // Probe runs against the fixed ChatGPT origin through the submitted URL; the
+  // reply distinguishes an unreachable proxy (ok:false in value) from a bad
+  // request (outer error). Nothing about the proxy address is logged or echoed.
+  const handleProxyTest = (payload, signal) => rpcAction(signal, async () => {
+    if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+      return publicError('invalid-input', 'Invalid proxy test request')
+    }
+    const keys = Object.keys(payload)
+    if (keys.length !== 1 || keys[0] !== PROXY_URL_FIELD) {
+      return publicError('invalid-input', 'Enter a proxy URL to test')
+    }
+    let proxyUrl
+    try { proxyUrl = validateProxyUrl(payload[PROXY_URL_FIELD]) } catch {
+      return publicError('invalid-input', 'Invalid proxy URL. Use an http:// or https:// proxy address without credentials, path, query or hash.')
+    }
+    if (proxyUrl === '') return publicError('invalid-input', 'Enter a proxy URL to test')
+    // testIndependentProxy resolves with { ok: false } for an unreachable proxy;
+    // a rejection here is an unexpected internal failure and must not masquerade
+    // as a connectivity result.
+    const result = await testProxy(proxyUrl)
+    signal?.throwIfAborted()
+    const reachable = result?.ok === true
+    return ok({
+      ok: reachable,
+      latencyMs: Number.isFinite(result?.latencyMs) ? result.latencyMs : 0,
+      ...(reachable ? {} : { error: typeof result?.error === 'string' && result.error ? result.error : 'Proxy connection failed' }),
+    })
+  }, () => publicError('internal', 'Could not test proxy connection'))
+
   const endpoints = {
     'predictions/models': (_payload, signal) => rpcAction(signal, async () =>
       ok(await composerPredictions?.modelNames(modelCatalog?.getModels?.() ?? [], signal) ?? []),
@@ -453,6 +505,7 @@ export function createSubscriptionRpcHandler({
 
     'preferences/status': (payload, signal) => handlePreferences('preferences/status', payload, signal),
     'preferences/update': (payload, signal) => handlePreferences('preferences/update', payload, signal),
+    'proxy/test': (payload, signal) => handleProxyTest(payload, signal),
 
     usage: (payload, signal) => rpcAction(signal, async () =>
       ok(await usageReader.read({ force: payload?.force === true, signal })),

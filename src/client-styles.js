@@ -502,4 +502,10 @@ a.codexVoiceCall{display:flex;align-items:center;justify-content:center;box-sizi
 .codexSubscriptionHealthItem[data-status=warn]{border-color:var(--dsw-alias-state-warning-primary,#d97706)}
 .codexSubscriptionHealthItem[data-status=warn] .codexSubscriptionHealthValue{color:var(--dsw-alias-state-warning-primary,#d97706)}
 @media(prefers-reduced-motion:reduce){.dcsSwitch>span{transition:none}}
+.codexSubscriptionProxyUrl{display:flex;flex-direction:column;gap:6px}
+.codexSubscriptionProxyUrl>.codexSubscriptionPreferenceLabel{font-size:13px;line-height:20px;color:var(--dsw-alias-label-primary)}
+.codexSubscriptionProxyOptions{display:flex;flex-direction:column;gap:2px}
+.codexSubscriptionProxyOptions .codexSubscriptionPreference{padding:4px 0}
+.codexSubscriptionProxyFeedback{display:flex;flex-direction:column;gap:4px;font-size:13px;line-height:20px}
+.codexSubscriptionProxyFeedback:empty{display:none}
 `
